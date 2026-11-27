@@ -95,6 +95,7 @@ def create_app(db_path: str | None = None,
                 "health": "GET /health",
                 "topology": "GET /topology",
                 "capacity": "GET /capacity",
+                "capacity_cache_stats": "GET /capacity/cache-stats",
                 "reserve_batch": "POST /reservations/batch",
                 "list_reservations": "GET /reservations?status=active",
                 "get_reservation": "GET /reservations/{reservation_id}",
@@ -121,6 +122,11 @@ def create_app(db_path: str | None = None,
     def get_nodes_alias():
         # Convenience alias for /capacity.
         return service.capacity_status()
+
+    @app.get("/capacity/cache-stats", tags=["topology"])
+    def get_capacity_cache_stats():
+        """Per-node recompute counters: which nodes actually recomputed."""
+        return service.capacity_cache_stats()
 
     # ---------- reservations ----------
 

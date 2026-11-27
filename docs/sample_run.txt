@@ -1,4 +1,4 @@
-NUMA 预留 API 演示 -> http://127.0.0.1:18090
+NUMA 预留 API 演示 -> http://127.0.0.1:18093
 health: {'status': 'ok'}
   [PASS] 载入拓扑成功 -- source=file:/workspace/topology/topology.json nodes=2
   node0: 8 physical cores / 16 logical CPUs / 32768MB
@@ -13,13 +13,13 @@ health: {'status': 'ok'}
 步骤 1：整批预留 3 个容器（一次请求，全成或全败）
 ==============================================================================
   [PASS] 整批预留返回 201 -- HTTP 201
-  batch_id=batch_6f4e2112e974
+  batch_id=batch_4b6a7a0f7009
   - demo-web     node=0 cores=2 mem=4096MB cpuset=0-1,16-17 cpus=[0, 1, 16, 17]
   - demo-db      node=1 cores=4 mem=16384MB cpuset=8-11,24-27 cpus=[8, 9, 10, 11, 24, 25, 26, 27]
   - demo-cache   node=0 cores=1 mem=2048MB cpuset=2,18 cpus=[2, 18]
 {
-  "reservation_id": "rsv_026f4e78658b",
-  "batch_id": "batch_6f4e2112e974",
+  "reservation_id": "rsv_5d58eade1cac",
+  "batch_id": "batch_4b6a7a0f7009",
   "container_name": "demo-web",
   "node_id": 0,
   "cores": 2,
@@ -48,7 +48,7 @@ health: {'status': 'ok'}
     }
   ],
   "status": "active",
-  "created_at": "2026-11-26T23:36:09.833397+00:00"
+  "created_at": "2026-11-27T21:43:48.685220+00:00"
 }
   [PASS] 返回了每个容器的 CPU 列表与内存节点
   [PASS] [开场批次后] 全局不变量：3 个有效预留 -- 无 CPU 重叠 / 整核线程齐全 / 核内+内存同节点 / 内存不超卖
@@ -87,11 +87,11 @@ health: {'status': 'ok'}
   目标 node=0: 空闲整核=5, 空闲内存=26624MB
   每个并发批次需要 2 整核 + 4096MB；预计恰好 2 个批次成功、3 个失败
   并发结果: 201 x 2, 409 x 3, 其他 x 0
-    WIN  batch_5d372d170480 orders=['rsv_7261f7182fc9', 'rsv_86fd8e62b450'] cpusets=['5,21', '6,22']
+    LOSE HTTP 409 insufficient_capacity
+    WIN  batch_9f1f0a548e25 orders=['rsv_4b82f45ef74b', 'rsv_5ce66975c5db'] cpusets=['3,19', '4,20']
     LOSE HTTP 409 insufficient_capacity
     LOSE HTTP 409 insufficient_capacity
-    LOSE HTTP 409 insufficient_capacity
-    WIN  batch_264ce9504fe1 orders=['rsv_8dc6aad25378', 'rsv_a65ad5a328bc'] cpusets=['3,19', '4,20']
+    WIN  batch_a32a3b721720 orders=['rsv_ab91670520fa', 'rsv_a2b43df7b9ca'] cpusets=['5,21', '6,22']
   [PASS] 恰好 2 个整批成功 -- actual 2
   [PASS] 恰好 3 个整批被拒(409) -- actual 3
   [PASS] 没有 5xx / 其他状态码
@@ -103,13 +103,48 @@ health: {'status': 'ok'}
 ==============================================================================
   [PASS] 释放前：2 核探测申请被拒(409) -- HTTP 409
   [PASS] 按单释放返回 200 且 changed=true -- HTTP 200
-  released order: rsv_7261f7182fc9 cpus=[5, 21] node=0
+  released order: rsv_4b82f45ef74b cpus=[3, 19] node=0
   [PASS] 释放后该节点空闲整核恰好 +1 -- before=1, after=2
   [PASS] 释放后：同样的 2 核探测申请成功(201) -- HTTP 201
-  probe reservation=rsv_ee323ffbbc3f node=0 cpuset=5,7,21,23
+  probe reservation=rsv_9d88bc9a6380 node=0 cpuset=3,7,19,23
   [PASS] 重复释放同一单幂等 (200, changed=false) -- HTTP 200
   [PASS] 释放不存在的预留单 -> 404 -- HTTP 404
-  [PASS] [演示结束] 全局不变量：7 个有效预留 -- 无 CPU 重叠 / 整核线程齐全 / 核内+内存同节点 / 内存不超卖
+
+==============================================================================
+步骤 5：整机余量轮询的按节点缓存（/capacity/cache-stats 计数核对）
+==============================================================================
+  清场：按单释放 7 个遗留 demo 单
+  [PASS] 轮询未变化的节点：零重算（全部复用缓存） -- delta={'0': 0, '1': 0}
+  [PASS] 每个节点都命中缓存 -- hits +2 / 2 节点
+  [PASS] 跨节点开单返回 201 -- HTTP 201
+  - demo-cache-x0  node=0 cpuset=0,16
+  - demo-cache-x1  node=1 cpuset=8,24
+  [PASS] 跨节点开单：恰好两个落单节点各重算 1 次 -- delta={'0': 1, '1': 1} expected={'0': 1, '1': 1}
+  [PASS] 单节点开单返回 201 -- HTTP 201
+  [PASS] 单节点开单：只有 node0 重算 -- delta={'0': 1, '1': 0} expected={'0': 1, '1': 0}
+  [PASS] 放不下整批返回 409 -- HTTP 409
+  [PASS] 拒单后：零重算，继续复用原结果 -- delta={'0': 0, '1': 0}
+  [PASS] 按单释放 changed=true -- HTTP 200
+  [PASS] 按单释放：只有 node0 重算 -- delta={'0': 1, '1': 0} expected={'0': 1, '1': 0}
+  [PASS] 重复释放幂等 changed=false -- HTTP 200
+  [PASS] 重复释放后：零重算，继续复用原结果 -- delta={'0': 0, '1': 0}
+  [PASS] 整批释放 released_count=2 -- HTTP 200
+  [PASS] 整批释放：恰好两个节点各重算 1 次 -- delta={'0': 1, '1': 1} expected={'0': 1, '1': 1}
+  [PASS] 所有 demo 单释放后容量视图复原
+  最终缓存计数:
+{
+  "state_version": 16,
+  "cache_hits": 18,
+  "recompute_counts": {
+    "0": 9,
+    "1": 5
+  },
+  "cached_nodes": [
+    0,
+    1
+  ]
+}
+  [PASS] [演示结束] 全局不变量：0 个有效预留 -- 无 CPU 重叠 / 整核线程齐全 / 核内+内存同节点 / 内存不超卖
 
 ==============================================================================
 核对结果汇总
@@ -133,7 +168,22 @@ health: {'status': 'ok'}
   [PASS] 释放后：同样的 2 核探测申请成功(201)
   [PASS] 重复释放同一单幂等 (200, changed=false)
   [PASS] 释放不存在的预留单 -> 404
-  [PASS] [演示结束] 全局不变量：7 个有效预留
+  [PASS] 轮询未变化的节点：零重算（全部复用缓存）
+  [PASS] 每个节点都命中缓存
+  [PASS] 跨节点开单返回 201
+  [PASS] 跨节点开单：恰好两个落单节点各重算 1 次
+  [PASS] 单节点开单返回 201
+  [PASS] 单节点开单：只有 node0 重算
+  [PASS] 放不下整批返回 409
+  [PASS] 拒单后：零重算，继续复用原结果
+  [PASS] 按单释放 changed=true
+  [PASS] 按单释放：只有 node0 重算
+  [PASS] 重复释放幂等 changed=false
+  [PASS] 重复释放后：零重算，继续复用原结果
+  [PASS] 整批释放 released_count=2
+  [PASS] 整批释放：恰好两个节点各重算 1 次
+  [PASS] 所有 demo 单释放后容量视图复原
+  [PASS] [演示结束] 全局不变量：0 个有效预留
 
-共 20 项检查，失败 0 项
+共 35 项检查，失败 0 项
 全部通过 ✅

@@ -13,6 +13,21 @@ valid at their effective instant.
 accessed by another process, a physical core can never be double-booked.
 Releasing deletes the matching rows, which makes the cores available
 again; existing reservations are never moved.
+
+Capacity read path (``GET /capacity`` and its ``/nodes`` alias)
+---------------------------------------------------------------
+The per-node headroom payloads are memoized in a commit-versioned
+:class:`~app.capacity_cache.NodeCapacityCache` (single-process
+deployment).  Each committed mutation bumps ``state_meta.version`` in
+the same transaction and invalidates — just before COMMIT — only the
+nodes whose occupancy actually changed, so polling reuses the cached
+payloads of unchanged nodes.  Readers pin one WAL snapshot per request,
+therefore every number in a response comes from the same committed
+state, and writers are never blocked while a response is assembled.
+Rejected batches and duplicate releases commit no change and keep the
+cache fully reusable.  On startup the cache is cold and the first poll
+recomputes every node from whatever the (possibly pre-existing) SQLite
+volume holds, i.e. margins are restored from the active reservations.
 """
 
 from __future__ import annotations
@@ -24,10 +39,11 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .allocator import AllocationError, Assignment, ContainerSpec, NodeFree, plan_batch
-from .topology import Topology
+from .capacity_cache import NodeCapacityCache
+from .topology import MAX_NODES, Topology
 
 
 class NotFoundError(LookupError):
@@ -90,6 +106,14 @@ CREATE TABLE IF NOT EXISTS occupied_cores (
 );
 CREATE INDEX IF NOT EXISTS idx_occupied_reservation
     ON occupied_cores(reservation_id);
+
+-- Single-row committed-state version.  Every mutation transaction bumps it;
+-- capacity readers tag cached per-node payloads with it.  Created on first
+-- boot, so old data volumes get it (starting at 0) via IF NOT EXISTS.
+CREATE TABLE IF NOT EXISTS state_meta (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    version     INTEGER NOT NULL
+);
 """
 
 
@@ -126,7 +150,13 @@ class ReservationService:
         self.topology = topology
         # Serializes mutations (and their read-then-plan critical section).
         self._write_lock = threading.Lock()
-        self._initialize()
+        persisted_version = self._initialize()
+        # Static per-node descriptors (topology is fixed for the process).
+        self._static_nodes = self._load_static_nodes()
+        self._node_ids = [n.node_id for n in self.topology.nodes]
+        # Cold cache: the first poll recomputes every node from the DB,
+        # which restores margins from any pre-existing active reservations.
+        self._cache = NodeCapacityCache(self._node_ids, persisted_version)
 
     # ---------- plumbing ----------
 
@@ -139,13 +169,16 @@ class ReservationService:
         conn.execute("PRAGMA busy_timeout = 15000")
         return conn
 
-    def _initialize(self) -> None:
+    def _initialize(self) -> int:
+        """Create/refresh schema and static tables; return persisted version."""
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         conn = self._connect()
         try:
             # WAL lets GET readers proceed while a writer is committing.
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
+            conn.execute(
+                "INSERT OR IGNORE INTO state_meta(id, version) VALUES (1, 0)")
             for node in self.topology.nodes:
                 conn.execute(
                     "INSERT OR IGNORE INTO nodes(node_id, memory_total_mb) VALUES (?, ?)",
@@ -162,8 +195,43 @@ class ReservationService:
                         (node.node_id, core.physical_core_id,
                          json.dumps(list(core.logical_cpus))),
                     )
+            row = conn.execute(
+                "SELECT version FROM state_meta WHERE id = 1").fetchone()
+            return int(row["version"])
         finally:
             conn.close()
+
+    def _load_static_nodes(self) -> dict[int, dict[str, Any]]:
+        """Load per-node static descriptors from the DB (core_pk mapping).
+
+        The topology is fixed for the deployment, so the core table —
+        including the stable ``core_pk`` values of a pre-existing volume —
+        is read once and reused for every capacity response.
+        """
+        conn = self._connect()
+        try:
+            core_rows = conn.execute(
+                "SELECT core_pk, node_id, physical_core_id, logical_cpus "
+                "FROM cores ORDER BY node_id, physical_core_id"
+            ).fetchall()
+            mem_rows = conn.execute(
+                "SELECT node_id, memory_total_mb FROM nodes").fetchall()
+        finally:
+            conn.close()
+        mem_by_node = {r["node_id"]: r["memory_total_mb"] for r in mem_rows}
+        static: dict[int, dict[str, Any]] = {}
+        for node in self.topology.nodes:
+            cores = [
+                (r["core_pk"], r["physical_core_id"],
+                 json.loads(r["logical_cpus"]))
+                for r in core_rows if r["node_id"] == node.node_id
+            ]
+            static[node.node_id] = {
+                "memory_total_mb": mem_by_node[node.node_id],
+                "cores": cores,  # ordered by physical_core_id
+                "logical_cpus_total": sum(len(c[2]) for c in cores),
+            }
+        return static
 
     # ---------- snapshots / serialization ----------
 
@@ -214,6 +282,24 @@ class ReservationService:
         if row is None:  # should never happen
             raise RuntimeError(f"core_pk {core_pk} missing from topology table")
         return row
+
+    def _note_committed_mutation(self, conn: sqlite3.Connection,
+                                 changed_node_ids: Iterable[int]) -> None:
+        """Version + cache-invalidation hook for committed mutations.
+
+        Called inside the write transaction, just before COMMIT, with the
+        nodes whose occupancy actually changed.  The in-process cache
+        invalidation is ordered before the commit becomes visible, so no
+        reader can observe the new committed state through stale entries.
+        An empty ``changed_node_ids`` (rejected batch, duplicate release)
+        is a no-op: polling keeps reusing every cached payload.
+        """
+        changed = set(changed_node_ids)
+        if not changed:
+            return
+        new_version = self._cache.invalidate(changed)
+        conn.execute("UPDATE state_meta SET version = ? WHERE id = 1",
+                     (new_version,))
 
     # ---------- commands ----------
 
@@ -311,6 +397,9 @@ class ReservationService:
                         "created_at": created_at,
                     })
 
+                # Invalidate exactly the nodes this batch landed on.
+                self._note_committed_mutation(
+                    conn, {asg.node_id for asg in assignments})
                 conn.execute("COMMIT")
             except AllocationError:
                 conn.execute("ROLLBACK")
@@ -369,6 +458,10 @@ class ReservationService:
                         "DELETE FROM occupied_cores WHERE reservation_id = ?",
                         (reservation_id,),
                     )
+                    # Only the released order's node changed occupancy.
+                    self._note_committed_mutation(conn, {row["node_id"]})
+                # Duplicate release (changed=False): no version bump, the
+                # cached capacity payloads keep being reused as-is.
                 conn.execute("COMMIT")
             except sqlite3.OperationalError as exc:
                 try:
@@ -395,7 +488,7 @@ class ReservationService:
                     conn.execute("ROLLBACK")
                     raise NotFoundError(f"unknown batch {batch_id}")
                 rows = conn.execute(
-                    "SELECT reservation_id FROM reservations "
+                    "SELECT reservation_id, node_id FROM reservations "
                     "WHERE batch_id = ? AND status = 'active'",
                     (batch_id,),
                 ).fetchall()
@@ -410,6 +503,9 @@ class ReservationService:
                     conn.execute(
                         "DELETE FROM occupied_cores WHERE reservation_id = ?", (rid,)
                     )
+                # Only nodes that actually held now-released orders change.
+                self._note_committed_mutation(
+                    conn, {r["node_id"] for r in rows})
                 conn.execute("COMMIT")
             finally:
                 conn.close()
@@ -502,56 +598,99 @@ class ReservationService:
         finally:
             conn.close()
 
+    def _compute_node_payloads(self, conn: sqlite3.Connection,
+                               node_ids: Iterable[int]
+                               ) -> dict[int, dict[str, Any]]:
+        """Compute /capacity payloads for ``node_ids`` from ``conn``.
+
+        Must be called inside the request's pinned read snapshot so the
+        returned values reflect exactly that committed state.
+        """
+        out: dict[int, dict[str, Any]] = {}
+        for nid in node_ids:
+            st = self._static_nodes[nid]
+            used_mem = conn.execute(
+                "SELECT COALESCE(SUM(memory_mb), 0) AS s FROM reservations "
+                "WHERE status = 'active' AND node_id = ?", (nid,),
+            ).fetchone()["s"]
+            active_cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM reservations "
+                "WHERE status = 'active' AND node_id = ?", (nid,),
+            ).fetchone()["c"]
+            free_pks = {
+                r["core_pk"] for r in conn.execute(
+                    "SELECT c.core_pk AS core_pk FROM cores c "
+                    "WHERE c.node_id = ? AND NOT EXISTS ("
+                    "  SELECT 1 FROM occupied_cores o "
+                    "  WHERE o.core_pk = c.core_pk)",
+                    (nid,),
+                ).fetchall()
+            }
+            free_core_ids: list[int] = []
+            free_cpus: list[int] = []
+            for core_pk, phys_id, logical in st["cores"]:
+                if core_pk in free_pks:
+                    free_core_ids.append(phys_id)
+                    free_cpus.extend(logical)
+            total_cores = len(st["cores"])
+            out[nid] = {
+                "node_id": nid,
+                "memory_total_mb": st["memory_total_mb"],
+                "memory_used_mb": used_mem,
+                "memory_free_mb": st["memory_total_mb"] - used_mem,
+                "physical_cores_total": total_cores,
+                "physical_cores_used": total_cores - len(free_pks),
+                "physical_cores_free": len(free_pks),
+                "logical_cpus_total": st["logical_cpus_total"],
+                "logical_cpus_free": len(free_cpus),
+                "free_physical_core_ids": free_core_ids,
+                "free_logical_cpus": sorted(free_cpus),
+                "active_reservations": active_cnt,
+            }
+        return out
+
     def capacity_status(self) -> dict[str, Any]:
+        """Whole-machine headroom, reusing cached payloads of unchanged nodes.
+
+        One WAL read transaction pins a consistent committed snapshot for
+        the whole response; writers keep proceeding while it is assembled.
+        """
         conn = self._connect()
         try:
-            nodes_out: list[dict[str, Any]] = []
-            snap = {n.node_id: n for n in self._free_snapshot(conn)}
-            counts = {
-                r["node_id"]: r["c"]
-                for r in conn.execute(
-                    "SELECT node_id, COUNT(*) AS c FROM reservations "
-                    "WHERE status = 'active' GROUP BY node_id"
-                ).fetchall()
-            }
-            for node in self.topology.nodes:
-                free = snap[node.node_id]
-                free_pk_set = set(free.core_pks)
-                free_core_ids: list[int] = []
-                free_cpus: list[int] = []
-                core_rows = conn.execute(
-                    "SELECT core_pk, physical_core_id, logical_cpus "
-                    "FROM cores WHERE node_id = ? ORDER BY physical_core_id",
-                    (node.node_id,),
-                ).fetchall()
-                total_cores = len(core_rows)
-                for cr in core_rows:
-                    if cr["core_pk"] in free_pk_set:
-                        free_core_ids.append(cr["physical_core_id"])
-                        free_cpus.extend(json.loads(cr["logical_cpus"]))
-                used_mem = node.memory_total_mb - free.free_memory_mb
-                nodes_out.append({
-                    "node_id": node.node_id,
-                    "memory_total_mb": node.memory_total_mb,
-                    "memory_used_mb": used_mem,
-                    "memory_free_mb": free.free_memory_mb,
-                    "physical_cores_total": total_cores,
-                    "physical_cores_used": total_cores - free.free_cores,
-                    "physical_cores_free": free.free_cores,
-                    "logical_cpus_total": sum(
-                        len(c.logical_cpus) for c in node.cores),
-                    "logical_cpus_free": len(free_cpus),
-                    "free_physical_core_ids": free_core_ids,
-                    "free_logical_cpus": sorted(free_cpus),
-                    "active_reservations": counts.get(node.node_id, 0),
-                })
-            return {
-                "node_count": len(nodes_out),
-                "max_nodes": 4,
-                "nodes": nodes_out,
-            }
+            conn.execute("BEGIN")  # deferred read snapshot (WAL)
+            v_snap = conn.execute(
+                "SELECT version FROM state_meta WHERE id = 1"
+            ).fetchone()["version"]
+
+            payloads: dict[int, dict[str, Any]] = {}
+            missing: list[int] = []
+            for nid in self._node_ids:
+                cached = self._cache.lookup(nid, v_snap)
+                if cached is None:
+                    missing.append(nid)
+                else:
+                    payloads[nid] = cached
+
+            if missing:
+                computed = self._compute_node_payloads(conn, missing)
+                self._cache.note_recomputes(missing)
+                # Stored only if no commit raced us; either way the
+                # response below reflects exactly v_snap.
+                self._cache.store(v_snap, computed)
+                payloads.update(computed)
+            conn.execute("ROLLBACK")  # read-only snapshot; nothing to commit
         finally:
             conn.close()
+
+        return {
+            "node_count": len(self._node_ids),
+            "max_nodes": MAX_NODES,
+            "nodes": [payloads[nid] for nid in self._node_ids],
+        }
+
+    def capacity_cache_stats(self) -> dict[str, Any]:
+        """Diagnostics: per-node recompute counters proving cache reuse."""
+        return self._cache.stats()
 
     def health_check(self) -> bool:
         conn = self._connect()

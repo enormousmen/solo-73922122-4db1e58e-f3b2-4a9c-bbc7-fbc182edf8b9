@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""端到端 API 演示：整批预留、并发争抢、整批拒绝、按单释放。
+"""端到端 API 演示：整批预留、并发争抢、整批拒绝、按单释放、容量缓存核对。
 
 仅使用 Python 标准库，可直接在宿主机运行：
 
@@ -15,7 +15,10 @@
   3. 演示超上限(9 个 -> 422)与容量不足(-> 409 整批拒绝、占用不变)；
   4. 用栅栏同时发起 N 个互相竞争的批次，核对恰有算术确定数量的批次成功；
   5. 全局核对 CPU 不重叠、整核线程齐全、节点内存不超卖；
-  6. 释放单个预留单，演示余量精确归还、之前失败的申请随后成功。
+  6. 释放单个预留单，演示余量精确归还、之前失败的申请随后成功；
+  7. 用 /capacity/cache-stats 的可重复计数，逐节点核对：轮询复用未变化
+     节点、跨节点开单/按单释放/整批释放只让占用变化的节点重算、拒单与
+     重复释放零重算。
 
 任何关键断言失败都会以退出码 1 结束。
 """
@@ -368,6 +371,140 @@ def release_demo(cli: Client, tid: int, leftover: int, mem_q: int,
     check("释放不存在的预留单 -> 404", code == 404, f"HTTP {code}")
 
 
+def recompute_delta(before: dict, after: dict) -> dict[str, int]:
+    """Per-node recompute-counter delta between two cache-stats snapshots."""
+    keys = set(before["recompute_counts"]) | set(after["recompute_counts"])
+    return {k: after["recompute_counts"].get(k, 0)
+            - before["recompute_counts"].get(k, 0) for k in sorted(keys)}
+
+
+def cache_demo(cli: Client, topology: dict, cap0: dict) -> None:
+    """步骤 5：用可重复的计数核对哪些节点在轮询时重算了余量。"""
+    banner("步骤 5：整机余量轮询的按节点缓存（/capacity/cache-stats 计数核对）")
+    node_ids = [n["node_id"] for n in topology["nodes"]]
+    zero = {str(n): 0 for n in node_ids}
+    n0 = node_ids[0]
+    n1 = node_ids[1] if len(node_ids) > 1 else node_ids[0]
+
+    def stats():
+        code, body = cli.call("GET", "/capacity/cache-stats")
+        assert code == 200, body
+        return body
+
+    # 5.0 清场：把前面步骤留下的 demo-* 单全部按单释放，回到已知余量。
+    _, body = cli.call("GET", "/reservations?status=active")
+    leftovers = [r["reservation_id"] for r in body["reservations"]
+                 if (r.get("container_name") or "").startswith("demo-")]
+    for rid in leftovers:
+        cli.call("POST", f"/reservations/{rid}/release")
+    print(f"  清场：按单释放 {len(leftovers)} 个遗留 demo 单")
+
+    # 5.1 连续轮询：第二次全部命中缓存，任何节点都不重算。
+    cli.call("GET", "/capacity")  # 先补齐清场造成的失效
+    s0 = stats()
+    cli.call("GET", "/capacity")
+    s1 = stats()
+    d = recompute_delta(s0, s1)
+    check("轮询未变化的节点：零重算（全部复用缓存）", d == zero, f"delta={d}")
+    check("每个节点都命中缓存",
+          s1["cache_hits"] - s0["cache_hits"] == len(node_ids),
+          f"hits +{s1['cache_hits'] - s0['cache_hits']} / {len(node_ids)} 节点")
+
+    # 5.2 跨节点开单：一批两台容器分别钉到两个节点。
+    s0 = stats()
+    code, batch = cli.call("POST", "/reservations/batch", {"containers": [
+        {"name": "demo-cache-x0", "cores": 1, "memory_mb": 256, "node_id": n0},
+        {"name": "demo-cache-x1", "cores": 1, "memory_mb": 256, "node_id": n1},
+    ]})
+    check("跨节点开单返回 201", code == 201, f"HTTP {code}")
+    if code != 201:
+        dump(batch)
+        raise SystemExit("跨节点开单失败，无法继续缓存核对")
+    for c in batch["containers"]:
+        print(f"  - {c['container_name']:<14} node={c['node_id']} "
+              f"cpuset={c['cpuset']}")
+    cli.call("GET", "/capacity")
+    s1 = stats()
+    d = recompute_delta(s0, s1)
+    expected = dict(zero)
+    expected[str(n0)] += 1
+    expected[str(n1)] += 1
+    check("跨节点开单：恰好两个落单节点各重算 1 次", d == expected,
+          f"delta={d} expected={expected}")
+
+    # 5.3 单节点开单：只有该节点重算。
+    s0 = stats()
+    code, one = cli.call("POST", "/reservations/batch", {"containers": [
+        {"name": "demo-cache-solo", "cores": 1, "memory_mb": 256,
+         "node_id": n0}]})
+    check("单节点开单返回 201", code == 201, f"HTTP {code}")
+    if code != 201:
+        raise SystemExit("单节点开单失败，无法继续缓存核对")
+    rid_solo = one["containers"][0]["reservation_id"]
+    cli.call("GET", "/capacity")
+    s1 = stats()
+    d = recompute_delta(s0, s1)
+    expected = dict(zero)
+    expected[str(n0)] += 1
+    check(f"单节点开单：只有 node{n0} 重算", d == expected,
+          f"delta={d} expected={expected}")
+
+    # 5.4 拒单：容量不足整批 409，任何节点都不重算。
+    huge = topology["nodes"][0]["physical_cores"] + 100
+    s0 = stats()
+    code, _ = cli.call("POST", "/reservations/batch", {"containers": [
+        {"name": "demo-cache-huge", "cores": huge, "memory_mb": 256,
+         "node_id": n0}]})
+    check("放不下整批返回 409", code == 409, f"HTTP {code}")
+    cli.call("GET", "/capacity")
+    s1 = stats()
+    d = recompute_delta(s0, s1)
+    check("拒单后：零重算，继续复用原结果", d == zero, f"delta={d}")
+
+    # 5.5 按单释放：只有该单所在节点重算。
+    s0 = stats()
+    code, rel = cli.call("POST", f"/reservations/{rid_solo}/release")
+    check("按单释放 changed=true",
+          code == 200 and rel.get("changed") is True, f"HTTP {code}")
+    cli.call("GET", "/capacity")
+    s1 = stats()
+    d = recompute_delta(s0, s1)
+    expected = dict(zero)
+    expected[str(n0)] += 1
+    check(f"按单释放：只有 node{n0} 重算", d == expected,
+          f"delta={d} expected={expected}")
+
+    # 5.6 重复释放同一单：幂等且零重算。
+    s0 = stats()
+    code, rel2 = cli.call("POST", f"/reservations/{rid_solo}/release")
+    check("重复释放幂等 changed=false",
+          code == 200 and rel2.get("changed") is False, f"HTTP {code}")
+    cli.call("GET", "/capacity")
+    s1 = stats()
+    d = recompute_delta(s0, s1)
+    check("重复释放后：零重算，继续复用原结果", d == zero, f"delta={d}")
+
+    # 5.7 整批释放 5.2 的跨节点批次：恰好两个节点各重算 1 次。
+    s0 = stats()
+    code, brel = cli.call("POST", f"/batches/{batch['batch_id']}/release")
+    check("整批释放 released_count=2",
+          code == 200 and brel.get("released_count") == 2, f"HTTP {code}")
+    cli.call("GET", "/capacity")
+    s1 = stats()
+    d = recompute_delta(s0, s1)
+    expected = dict(zero)
+    expected[str(n0)] += 1
+    expected[str(n1)] += 1
+    check("整批释放：恰好两个节点各重算 1 次", d == expected,
+          f"delta={d} expected={expected}")
+
+    # 5.8 收尾：容量视图回到演示开始前的样子；打印累计计数。
+    _, cap_now = cli.call("GET", "/capacity")
+    check("所有 demo 单释放后容量视图复原", cap_now == cap0)
+    print("  最终缓存计数:")
+    dump(stats())
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -396,6 +533,8 @@ def main() -> int:
 
     tid, leftover, mem_q, rid = contention_demo(cli, topology)
     release_demo(cli, tid, leftover, mem_q, rid)
+
+    cache_demo(cli, topology, cap0)
 
     verify_global_invariants(cli, topology, "演示结束")
 
